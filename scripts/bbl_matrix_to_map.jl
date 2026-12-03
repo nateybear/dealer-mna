@@ -12,7 +12,7 @@ using Base.Threads
 #   - Output stores observed − perturbation (the BBL moment difference).
 # Row layout in each .map file: `(iscen - 1) * n_tf + tf_idx`. `iscen` cycles
 # over the perturbation index (1..n_scen). n_scen = outerM − 1 =
-# Supply.SIM_SIZE + N_SHIFTS from bbl_matrix.jl.
+# length(Supply.Deviations.ALL) from bbl_matrix.jl.
 
 function write_R!(io, mat, n_tf, n_sims, n_scen)
     A = Mmap.mmap(io, Matrix{Float64}, (n_tf * n_scen, n_sims))

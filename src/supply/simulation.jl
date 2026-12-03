@@ -209,9 +209,21 @@ function realize(cf::Counterfactual, f, t, assortment, prices)
     )
 end
 
+# Compliance bits appended below a sentinel 1 bit, so node keys are isbits and JLD2 stores the
+# branch files' paths inline rather than one object per key.
+struct IotaBits
+    code::UInt8
+end
+const NO_BITS = IotaBits(0x01)
+Base.isempty(b::IotaBits) = b.code == NO_BITS.code
+Base.length(b::IotaBits) = 7 - leading_zeros(b.code)
+push_bit(b::IotaBits, ι::Bool) =
+    leading_zeros(b.code) > 0 ? IotaBits((b.code << 1) | ι) : error("IotaBits holds ≤ 7 quarters")
+pop_bit(b::IotaBits) = IotaBits(b.code >> 1)
+
 # (b, bits): the history that left the spine at quarter b and complied per `bits` from b on.
-# Spine nodes are (t, []).
-const NodeKey = Tuple{QuarterKey, Vector{Bool}}
+# Spine nodes are (t, NO_BITS).
+const NodeKey = Tuple{QuarterKey, IotaBits}
 
 next_quarter((y, q)) = q == 4 ? (y + 1, 1) : (y, q + 1)
 
@@ -228,44 +240,72 @@ end
     simulate_histories!(histories, cf, pb, spine, f, seed, t_seed) → nodes
 
 Follows dealer f's counterfactual histories off the simulated spine for every window in
-`T_START`, with compliance ι = 1{Q ≥ φ} under whatever prices the history plays:
-- one-shot: residual-demand draw r at t0, then the policy. Every draw that flips ι_t0 shares one
-  continuation, built only if some draw flips.
-- persistent: coordinated shift m at every quarter of the window.
+`T_START` and every deviation in `Deviations.ALL`, with compliance ι = 1{Q ≥ φ} under whatever
+prices the history plays:
+- `Oneshot`: the deviation at t0, then the policy. Every deviation that flips ι_t0 shares one
+  continuation, built only if some deviation flips; the rest continue on the spine.
+- `Persistent`: the deviation at every quarter of the window.
 
-Nodes are built the first time any history reaches them and shared from then on; a node's state
-is computed only once a history needs its children. Rivals stay on the spine. Writes
-`histories[(t0, f)]` and returns f's nodes.
+Nodes are built the first time any history reaches them and shared from then on; a node's state,
+and the residual-demand draws `Random` deviations play there, are computed only once a history
+needs them. Rivals stay on the spine. Writes `histories[(t0, f)].paths`, one node-key path per
+deviation (empty for a one-shot that continues on the spine), and returns f's nodes.
 """
 function simulate_histories!(
     histories, cf::Counterfactual, pb::PolicyBoosters, spine, f, seed, t_seed
 )
     nodes = Dict{NodeKey, NamedTuple}()
     states = Dict{NodeKey, Vector{Float32}}()
-    quarter_of(key) = foldl((t, _) -> next_quarter(t), key[2]; init = key[1])
+    draws = Dict{NodeKey, NTuple{2, Matrix{Float64}}}()
+    quarter_of(key) = foldl((t, _) -> next_quarter(t), 1:length(key[2]); init = key[1])
     record(key) = isempty(key[2]) ? spine[(key[1], f)] : nodes[key]
-    parent(key) = (key[1], key[2][1:(end - 1)])
+    parent(key) = (key[1], pop_bit(key[2]))
+
+    function residual!(key)
+        rec = nodes[key]
+        t = quarter_of(key)
+        handles = apply_policy!(cf, f, t, spine[(t, f)].assortment, rec.assortment, rec.prices)
+        sweep_added!(cf, t, handles)
+        s, pert_prices, pert_demands = residual_demand(
+            cf, f, t; return_draws = true, products = pb.products
+        )
+        undo_all!(cf, handles)
+        size(pert_demands, 2) == length(rec.assortment) || error(
+            "residual draws at node $key cover $(size(pert_demands, 2)) products, " *
+            "its assortment $(length(rec.assortment))",
+        )
+        draws[key] = (pert_prices, pert_demands)
+        return states[key] = reshape(s, :)
+    end
 
     function state!(key)
         isempty(key[2]) && return spine[(key[1], f)].state_actual
         haskey(states, key) && return states[key]
-        rec = nodes[key]
         # Empty assortment: the dealer sat the quarter out, so the state carries over.
-        isempty(rec.assortment) && return states[key] = state!(parent(key))
-        t = quarter_of(key)
-        handles = apply_policy!(cf, f, t, spine[(t, f)].assortment, rec.assortment, rec.prices)
-        sweep_added!(cf, t, handles)
-        s = reshape(residual_demand(cf, f, t; products = pb.products), :)
-        undo_all!(cf, handles)
-        return states[key] = s
+        isempty(nodes[key].assortment) && return states[key] = state!(parent(key))
+        return residual!(key)
+    end
+
+    # The record a history playing class c sees at `key`. Only nodes a `Random` deviation plays
+    # carry its draws, to keep the branch files small.
+    played(::Deviations.Uniform, key) = record(key)
+    function played(::Deviations.Random, key)
+        rec = record(key)
+        (isempty(key[2]) || isempty(rec.assortment) || haskey(rec, :perturbation_demands)) &&
+            return rec
+        haskey(draws, key) || residual!(key)
+        pert_prices, pert_demands = draws[key]
+        return nodes[key] = (;
+            rec..., perturbation_prices = pert_prices, perturbation_demands = pert_demands,
+        )
     end
 
     function step!(key, ι)
         t = quarter_of(key)
         child = if isempty(key[2])
-            ι == spine[(t, f)].iota ? (next_quarter(t), Bool[]) : (t, [ι])
+            ι == spine[(t, f)].iota ? (next_quarter(t), NO_BITS) : (t, push_bit(NO_BITS, ι))
         else
-            (key[1], [key[2]; ι])
+            (key[1], push_bit(key[2], ι))
         end
         (isempty(child[2]) || haskey(nodes, child)) && return child
         t_child = next_quarter(t)
@@ -281,41 +321,43 @@ function simulate_histories!(
         return child
     end
 
-    # ι decided at `key` by a history playing coordinated shift m there. The seed quarter's ι is
-    # observed, and a dealer with no products carries its ι forward.
-    function shift_iota(key, m)
-        rec = record(key)
+    # ι decided at `key` by a history playing class c there. The seed quarter's ι is observed, and
+    # a dealer with no products carries its ι forward.
+    function deviation_iota(c, key)
+        rec = played(c, key)
         (quarter_of(key) == t_seed || isempty(rec.assortment)) && return rec.iota
-        return sum(@view rec.coordinated_demands[m, :]) ≥ rec.phi
+        return Deviations.total_demand(c, rec) ≥ rec.phi
+    end
+
+    continuations = Dict{QuarterKey, Vector{NodeKey}}()
+    function path(::Deviations.Oneshot, c, root, n_ahead)
+        ι = record(root).iota
+        deviation_iota(c, root) == ι && return NodeKey[]
+        return get!(continuations, root[1]) do
+            key = step!(root, !ι)
+            walked = [key]
+            for _ in 2:n_ahead
+                key = step!(key, record(key).iota)
+                push!(walked, key)
+            end
+            return walked
+        end
+    end
+    function path(::Deviations.Persistent, c, root, n_ahead)
+        key = root
+        walked = NodeKey[]
+        for _ in 1:n_ahead
+            key = step!(key, deviation_iota(c, key))
+            push!(walked, key)
+        end
+        played(c, key)  # the window's last node is scored under c too
+        return walked
     end
 
     for t0 in T_START
+        root = (t0, NO_BITS)
         n_ahead = length(window_quarters(t0)) - 1
-        root = (t0, Bool[])
-        sp = spine[(t0, f)]
-        flips = falses(SIM_SIZE)
-        if t0 != t_seed && !isempty(sp.assortment)
-            flips .= (vec(sum(sp.perturbation_demands; dims = 2)) .≥ sp.phi) .!= sp.iota
-        end
-        oneshot_path = NodeKey[]
-        if any(flips)
-            key = step!(root, !sp.iota)
-            push!(oneshot_path, key)
-            for _ in 2:n_ahead
-                key = step!(key, record(key).iota)
-                push!(oneshot_path, key)
-            end
-        end
-        shift_paths = map(eachindex(COORDINATED_SHIFTS)) do m
-            local key = root
-            path = NodeKey[]
-            for _ in 1:n_ahead
-                key = step!(key, shift_iota(key, m))
-                push!(path, key)
-            end
-            return path
-        end
-        histories[(t0, f)] = (; oneshot_flips = flips, oneshot_path, shift_paths)
+        histories[(t0, f)] = (; paths = [path(a, c, root, n_ahead) for (a, c) in Deviations.ALL])
     end
     return nodes
 end

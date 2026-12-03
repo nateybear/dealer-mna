@@ -5,11 +5,8 @@ using SparseArrays
 
 const β = 0.95^0.25
 
-const N_SCENARIOS = Supply.SIM_SIZE
-
-# Single source of truth is Supply.COORDINATED_SHIFTS — derived here so any
-# change to the coord-shift list flows through automatically.
-const N_SHIFTS = length(Supply.COORDINATED_SHIFTS)
+const Deviations = Supply.Deviations
+const N_DEVIATIONS = length(Deviations.ALL)
 
 # -----------------------------------------------------------------------------
 # BBLIndex: canonical row/column orderings shared across every (fe_type,
@@ -51,6 +48,7 @@ end
 # "basis functions" (indicator functions) are columns
 const V = Vector{Float32}
 const M = SparseMatrixCSC{Float32}
+const Stratum = NamedTuple{(:scen, :tf_idx, :t, :model_year), Tuple{Int, Int, QuarterKey, Int}}
 struct BBLMatrices
     index::BBLIndex
     R_f::Matrix{V}
@@ -59,14 +57,19 @@ struct BBLMatrices
     C_t::Matrix{M}
     R_j::Matrix{V}
     C_j::Matrix{M}
+    # (quarter, model year) strata where scenario `scen`'s history moves row tf_idx's demand off
+    # the policy's, in any sim: what each moment row samples, for bbl_estimation's sample weights.
+    strata::Vector{Stratum}
 end
+
+@inline played(class, outcome, i_j, deviated) =
+    deviated ? Deviations.deviated(class, outcome, i_j) : (outcome.prices[i_j], outcome.q[i_j])
 
 function BBLMatrices(idx::BBLIndex, simulations, branch_files)
     ### construction helpers
-    # Row 1        = observed policy (the simulated spine)
-    # Rows 2..1+N_SCENARIOS       = one-shot residual-demand draws at t0, then the policy
-    # Rows 2+N_SCENARIOS..end     = persistent coordinated shifts (COORDINATED_SHIFTS)
-    outerM = N_SCENARIOS + N_SHIFTS + 1
+    # Row 1     = observed policy (the simulated spine)
+    # Row n + 1 = deviation n of Supply.Deviations.ALL
+    outerM = N_DEVIATIONS + 1
     outerN = length(simulations)
     filled(T, closure) =
         let out = Array{T}(undef, outerM, outerN)
@@ -82,51 +85,31 @@ function BBLMatrices(idx::BBLIndex, simulations, branch_files)
     j_lookup((_, _, j)) = idx.vehicle_col_index[j]
     t_lookup(((_, q), _, _)) = q
     f_lookup((_, f, _)) = idx.dealer_col_index[f]
+    stratum_cols = Iterators.product(
+        sort(unique(t for t0 in Supply.T_START for t in Supply.window_quarters(t0))),
+        sort(unique(j[3] for j in idx.vehicle_cols)),
+    )
+    stratum_col_index = Dict(k => i for (i, k) in enumerate(stratum_cols))
+    stratum_lookup((t, _, j)) = stratum_col_index[(t, j[3])]
 
-    policy_lookup(i_j, outcome) = outcome.prices[i_j], outcome.q[i_j]
-    function cf_lookup(n)
-        return (i_j, outcome) ->
-            get.(
-                (outcome.perturbation_prices, outcome.perturbation_demands),
-                Ref((n, i_j)),
-                0.0,
-            )
-    end
-    # Coordinated uniform shifts share the same (n, i_j) lookup shape as the
-    # per-product perturbations but read from a distinct pair of matrices.
-    function coord_lookup(n)
-        return (i_j, outcome) ->
-            get.(
-                (outcome.coordinated_prices, outcome.coordinated_demands),
-                Ref((n, i_j)),
-                0.0,
-            )
-    end
+    aggregator(col_lookup) = (tf, tup) -> (idx.tf_row_index[tf], col_lookup(tup))
 
-    aggregator(col_lookup) = function (tf, tup, outcome, i_j, scenario_lookup)
-        row = idx.tf_row_index[tf]
-        col = col_lookup(tup)
-        p, D = scenario_lookup(i_j, outcome)
-        return (; D, p, i = (row, col))
-    end
-
-    # (quarter, outcome, lookup) for each quarter of tf's window along scenario iscen's history
+    # (quarter, outcome, deviated) for each quarter of tf's window along deviation n's history
     # (0 = observed policy). Off-spine outcomes come from the sim's branch nodes.
-    function history_steps(tf, iscen, sim, branches)
+    function history_steps(tf, n, sim, branches)
         (t0, f) = tf
         quarters = Supply.window_quarters(t0)
-        spine = [(t, sim[(t, f)], policy_lookup) for t in quarters]
-        iscen == 0 && return spine
-        h = branches.histories[tf]
+        spine = [(t, sim[(t, f)], false) for t in quarters]
+        n == 0 && return spine
+        first_step = (t0, spine[1][2], true)
+        path = branches.histories[tf].paths[n]
+        # Only a one-shot deviation that leaves ι_t0 alone has an empty path.
+        isempty(path) && return vcat([first_step], spine[2:end])
         node(key) = isempty(key[2]) ? sim[(key[1], f)] : branches.nodes[f][key]
-        along(path, lookup) = [(quarters[k + 1], node(key), lookup) for (k, key) in enumerate(path)]
-        if iscen ≤ N_SCENARIOS
-            first_step = (t0, spine[1][2], cf_lookup(iscen))
-            h.oneshot_flips[iscen] || return vcat([first_step], spine[2:end])
-            return vcat([first_step], along(h.oneshot_path, policy_lookup))
-        end
-        lookup = coord_lookup(iscen - N_SCENARIOS)
-        return vcat([(t0, spine[1][2], lookup)], along(h.shift_paths[iscen - N_SCENARIOS], lookup))
+        persists = Deviations.persists(first(Deviations.ALL[n]))
+        return vcat(
+            [first_step], [(quarters[k + 1], node(key), persists) for (k, key) in enumerate(path)]
+        )
     end
 
     R_f = newV()
@@ -135,39 +118,76 @@ function BBLMatrices(idx::BBLIndex, simulations, branch_files)
     C_t = newM(4)
     R_j = newV()
     C_j = newM(length(idx.vehicle_cols))
+    R_s = newV()
+    C_s = newM(length(stratum_cols))
 
     containers_and_lookups = (
         (f_lookup, R_f, C_f),
         (t_lookup, R_t, C_t),
         (j_lookup, R_j, C_j),
+        (stratum_lookup, R_s, C_s),
     )
+
+    # C goes through triplets and one `sparse` call: setindex! shifts the whole CSC on every new
+    # entry, ~200× slower at these sizes.
+    function fill_cell!(n, isim, sim, branches)
+        class = n == 0 ? nothing : last(Deviations.ALL[n])
+        triplets = [(Int[], Int[], Float64[]) for _ in containers_and_lookups]
+        for tf in idx.tf_rows
+            steps = history_steps(tf, n, sim, branches)
+            for ((lookup, Rs, _), ijv) in zip(containers_and_lookups, triplets)
+                aggregate!(aggregator(lookup), tf, class, steps, Rs[n + 1, isim], ijv)
+            end
+        end
+        for ((_, _, Cs), (I, J, V)) in zip(containers_and_lookups, triplets)
+            Cs[n + 1, isim] = sparse(I, J, V, size(Cs[n + 1, isim])...)
+        end
+        return nothing
+    end
 
     for (isim, (simfile, branch_file)) in enumerate(zip(simulations, branch_files))
         sim = JLD2.load_object(simfile)
         branches = JLD2.load_object(branch_file)
-        for tf in idx.tf_rows, iscen in 0:(outerM - 1)
-            steps = history_steps(tf, iscen, sim, branches)
-            for (lookup, Rs, Cs) in containers_and_lookups
-                aggregate!(aggregator(lookup), tf, steps, Rs[iscen + 1, isim], Cs[iscen + 1, isim])
+        # Each deviation owns cell (n + 1, isim) of every container and only reads sim and
+        # branches, so the tasks need no lock.
+        Threads.@threads for n in 0:N_DEVIATIONS
+            fill_cell!(n, isim, sim, branches)
+        end
+        @info "Aggregated sim" isim
+    end
+
+    # Same accumulation order on both sides, so an untouched stratum cancels exactly.
+    found = [Set{Stratum}() for _ in 1:N_DEVIATIONS]
+    Threads.@threads for n in 1:N_DEVIATIONS
+        for isim in 1:outerN
+            D = C_s[1, isim] - C_s[n + 1, isim]
+            for (c, (t, y)) in enumerate(stratum_cols), k in nzrange(D, c)
+                nonzeros(D)[k] == 0 && continue
+                push!(found[n], (; scen = n, tf_idx = rowvals(D)[k], t, model_year = y))
             end
         end
     end
-    return BBLMatrices(idx, R_f, C_f, R_t, C_t, R_j, C_j)
+    strata = [s for set in found for s in set]
+    return BBLMatrices(idx, R_f, C_f, R_t, C_t, R_j, C_j, strata)
 end
 
 # for a given (t,f) tuple, walk its history `steps` forward a year and add its contribution to
-# our average W (from BBL). fun takes a (t, f, j) tuple, the step's outcome, j's position in it
-# and the scenario lookup, and returns (D realized demand, p chosen price, i index in C)
+# our average W (from BBL). fun takes the (t, f) row and a (t, f, j) tuple and returns i, the
+# index in C, pushed with its value onto the (I, J, V) triplets `ijv`. A deviated step plays
+# `class`'s price and demand, an undeviated one the policy's.
 # Rows in C correspond to positions in R, just a unique index for each (t,f) combination
 # Columns in C correspond to positions for different fixed effect indicators
-function aggregate!(fun, tf, steps, R::AbstractVector, C::SparseMatrixCSC)
+function aggregate!(fun, tf, class, steps, R::AbstractVector, (I, J, V))
     (_, f) = tf
-    for (fwd, (new_t, outcome, scenario_lookup)) in enumerate(steps)
+    for (fwd, (new_t, outcome, deviated)) in enumerate(steps)
         fwd -= 1 # number of periods ahead we are
         for (i_j, j) in enumerate(outcome.assortment)
-            (; D, p, i) = fun(tf, (new_t, f, j), outcome, i_j, scenario_lookup)
-            R[i[1]] += (β^fwd) * D * p  # βᵗ D(p) * p
-            C[i...] -= (β^fwd) * D # - βᵗ D(p) (and a slot for a component of mc_{jft})
+            p, D = played(class, outcome, i_j, deviated)
+            row, col = fun(tf, (new_t, f, j))
+            R[row] += (β^fwd) * D * p  # βᵗ D(p) * p
+            push!(I, row)
+            push!(J, col)
+            push!(V, -(β^fwd) * D) # - βᵗ D(p) (and a slot for a component of mc_{jft})
         end
     end
     return nothing

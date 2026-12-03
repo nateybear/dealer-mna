@@ -42,14 +42,11 @@ end
         return nothing
     end
 
-    (; index) = JLD2.load_object("data/bbl_matrix.jld2")
+    (; index, strata) = JLD2.load_object("data/bbl_matrix.jld2")
 
-    # Map layout per sim column: SIM_SIZE per-product local perturbations first,
-    # then N_SHIFTS coordinated uniform shifts. Both blocks share the same
-    # (rank, tf_idx) row indexing pattern used by accumulate_ranked!.
-    const N_LOCAL = Supply.SIM_SIZE
-    const N_SHIFTS = length(Supply.COORDINATED_SHIFTS)
-    const N_TOTAL = N_LOCAL + N_SHIFTS
+    # Map layout per sim column: one n_tf-row stripe per deviation of Supply.Deviations.ALL,
+    # in the (rank, tf_idx) row indexing pattern used by accumulate_ranked!.
+    const N_TOTAL = length(Supply.Deviations.ALL)
 
     n_tf = length(index.tf_rows)
     n_col = 50                                 # BBL sim replications; matches Snakefile expand range
@@ -63,27 +60,21 @@ end
     C_f_map = Mmap.mmap("data/bbl_C_f.map", Array{Float64, 3}, (n_row, n_col, n_f))
     C_t_map = Mmap.mmap("data/bbl_C_t.map", Array{Float64, 3}, (n_row, n_col, n_t))
 
-    # Block spec: (name, n_scen, map_row_lo, map_row_hi, sorted)
-    # - local×raw:      one-shot residual-demand draw k at t0, then the policy
-    # - coord×raw:      persistent coordinated shift k (COORDINATED_SHIFTS[k])
+    # Block spec: (name, n_scen, map_row_lo, map_row_hi, sorted), one per
+    # {oneshot, persistent} × {random, uniform} run of Supply.Deviations.blocks().
     # Deviation k is the same in every sim (fixed _PRICE_SEEDS, constant shifts), so a
     # revenue-sorted copy of a block would average the same deviations and add nothing.
-    local_map_lo = 1
-    local_map_hi = N_LOCAL * n_tf
-    coord_map_lo = local_map_hi + 1
-    coord_map_hi = n_row
-
-    block_specs = (
-        (:local_raw, N_LOCAL, local_map_lo, local_map_hi, false),
-        (:coord_raw, N_SHIFTS, coord_map_lo, coord_map_hi, false),
-    )
+    block_specs = [
+        (name, length(ns), (first(ns) - 1) * n_tf + 1, last(ns) * n_tf, false)
+        for (name, ns) in Supply.Deviations.blocks()
+    ]
 
     R_blocks = [zeros(Float64, n_tf * spec[2]) for spec in block_specs]
     Cj_blocks = [zeros(Float64, n_tf * spec[2], n_j) for spec in block_specs]
     Cf_blocks = [zeros(Float64, n_tf * spec[2], n_f) for spec in block_specs]
     Ct_blocks = [zeros(Float64, n_tf * spec[2], n_t) for spec in block_specs]
 
-    @info "Accumulating moment blocks" n_blocks = length(block_specs) n_col n_tf N_LOCAL N_SHIFTS
+    @info "Accumulating moment blocks" blocks = first.(block_specs) n_col n_tf N_TOTAL
     for s in 1:n_col
         R_slice = R_map[:, s]
         for (bi, (name, n_scen, lo, hi, sorted)) in enumerate(block_specs)
@@ -205,18 +196,47 @@ end
     #   tf_idx = ((i-1) mod n_tf) + 1, k = ((i-1) ÷ n_tf) + 1.
     # k = rank position for sorted blocks, raw scenario index for raw blocks.
     row_meta =
-        let meta = Vector{NamedTuple{(:block, :t, :k), Tuple{Symbol, Demand.QuarterKey, Int}}}()
-            for (bi, (name, n_scen, _lo, _hi, _sorted)) in enumerate(block_specs)
+        let meta = Vector{
+                NamedTuple{
+                    (:block, :t, :k, :tf_idx, :scen),
+                    Tuple{Symbol, Demand.QuarterKey, Int, Int, Int},
+                },
+            }()
+            for (bi, (name, n_scen, lo, _hi, _sorted)) in enumerate(block_specs)
                 for i in 1:(n_tf * n_scen)
                     keep[bi][i] || continue
                     tf_idx = ((i - 1) % n_tf) + 1
                     k = ((i - 1) ÷ n_tf) + 1
                     tf = index.tf_rows[tf_idx]
-                    push!(meta, (block = name, t = tf[1], k = k))
+                    scen = (lo - 1) ÷ n_tf + k
+                    push!(meta, (block = name, t = tf[1], k = k, tf_idx, scen))
                 end
             end
             meta
         end
+
+    # 1 / (rows sampling a (quarter, model year) stratum), averaged over each row's strata. On ε_i,
+    # not inside the inequality: a reweighted Σ ω_tj ΔΠ_tj ≥ 0 isn't implied by optimality.
+    const ω = let
+        rows = DataFrame([(; i, m.tf_idx, m.scen) for (i, m) in enumerate(row_meta)])
+        cells = innerjoin(rows, DataFrame(strata); on = [:tf_idx, :scen])
+        unsampled = setdiff(rows.i, cells.i)
+        isempty(unsampled) || error(
+            "$(length(unsampled)) kept moment rows sample no (quarter, model year) stratum, " *
+            "e.g. $(row_meta[first(unsampled)]); regenerate data/bbl_matrix.jld2",
+        )
+        w = @> cells begin
+            groupby([:t, :model_year])
+            transform(nrow => :n)
+            groupby(:i)
+            combine(:n => (n -> mean(inv, n)) => :ω)
+            sort(:i)
+        end
+        w.ω ./ mean(w.ω)
+    end
+    @info "Stratum sample weights" extrema(ω) by_block = [
+        (name, mean(ω[[m.block == name for m in row_meta]])) for name in first.(block_specs)
+    ]
 
     struct KnitroFailure <: Exception
         status::String
@@ -259,9 +279,8 @@ end
     add_sse_constraint!(c) = @constraint(model, sum(ϵ .^ 2) ≤ c)
 
     const SIGMA_FLOOR = 1e-8
-    weighted_sse_obj(σ) = sum((1 / max(σ[i], SIGMA_FLOOR)^2) * ϵ[i]^2 for i in 1:length(ϵ))
-    add_weighted_sse_constraint!(c, σ) =
-        @constraint(model, sum((1 / max(σ[i], SIGMA_FLOOR)^2) * ϵ[i]^2 for i in 1:length(ϵ)) ≤ c)
+    weighted_sse_obj(σ) = sum(@. ω / max(σ, SIGMA_FLOOR)^2 * ϵ^2)
+    add_weighted_sse_constraint!(c, σ) = @constraint(model, weighted_sse_obj(σ) ≤ c)
 
     set_start_values!(v) = set_start_value.(all_variables(model), v)
 
@@ -319,8 +338,8 @@ end
     set_sigma_for_diag!(σ) = (global _σ_for_diag = σ; nothing)
 
     # Attribute a solved bound to its binding constraint rows. In the weighted
-    # LP, the KKT shadow price on row i is ∝ ε_i/σ_i², so rank rows by the
-    # weighted residual ε_i/σ_i rather than raw ε_i — raw ε is dominated by
+    # LP, the KKT shadow price on row i is ∝ ω_i·ε_i/σ_i², so rank rows by the
+    # weighted residual √ω_i·ε_i/σ_i rather than raw ε_i — raw ε is dominated by
     # whichever row has the largest σ (cheapest slack sink) regardless of the
     # bound direction. Reports the top-K rows by weighted residual, grouped by
     # (block, quarter). `n_binding` = count of rows with ε_i > slack_floor
@@ -337,7 +356,7 @@ end
         n_binding = 0
         for i in eachindex(ε_vals)
             ε_i = ε_vals[i]
-            weighted[i] = ε_i / max(_σ_for_diag[i], 1e-8)
+            weighted[i] = sqrt(ω[i]) * ε_i / max(_σ_for_diag[i], 1e-8)
             ε_i > _ATTR_SLACK_FLOOR && (n_binding += 1)
         end
         # Top-K by weighted residual — these are the moments carrying the
@@ -468,7 +487,7 @@ function (@main)(_)
             unseen_vks
         ) unseen_vks
     @info "Step 1: unweighted feasibility" total_constraints n_j n_f n_t
-    c_unweighted, start_vals, sv = @fetch solve_bound!(MIN_SENSE, sum(ϵ .^ 2))
+    c_unweighted, start_vals, sv = @fetch solve_bound!(MIN_SENSE, sum(@. ω * ϵ^2))
     @info "Unweighted feasibility done" c_unweighted
 
     @everywhere workers() set_start_values!($start_vals)
@@ -569,13 +588,14 @@ function (@main)(_)
     # f_bounds = bounds_for("f", :f, n_f, f_skip_min, f_skip_max)
     # t_bounds = bounds_for("t", :t, n_t, t_skip_min, t_skip_max)
 
+    sample_weights = @fetch ω
     JLD2.save_object(
         "data/bbl_estimates.jld2",
         (;
             best_case, worst_case,
             w_weights, f_weights, t_weights, n_sales,
             avg_price_dollars, med_price_dollars, price_scale,
-            c_unweighted, c_weighted, σ,
+            c_unweighted, c_weighted, σ, ω = sample_weights,
         ),
     )
     return nothing
