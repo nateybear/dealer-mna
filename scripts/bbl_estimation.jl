@@ -218,6 +218,44 @@ end
             meta
         end
 
+    # 1 / (rows sampling a (quarter, model year) stratum), averaged over each row's strata; on ε_i,
+    # since a reweighted Σ ω_tj ΔΠ_tj ≥ 0 isn't implied by optimality. A row's strata cross its
+    # moved C_t (quarter-of-year) and C_j columns; t0 + 4 shares t0's column, so needs a later move.
+    const ω = let
+        t_seed = first(Supply.T_START)
+        in_season(qt, y) = (y - 1, 4) <= qt <= (y + 1, 1)
+        cells = NamedTuple{(:i, :t, :model_year), Tuple{Int, Demand.QuarterKey, Int}}[]
+        i = 0
+        for bi in eachindex(block_specs), r in axes(Ct_blocks[bi], 1)
+            i += 1
+            t0 = row_meta[i].t
+            moved_q = findall(!iszero, view(Ct_blocks[bi], r, :))
+            moved_later = any(!=(t0[2]), moved_q)
+            moved_j = findall(!iszero, view(Cj_blocks[bi], r, :))
+            years = unique(index.vehicle_cols[j][3] for j in moved_j)
+            for qt in Supply.window_quarters(t0), y in years
+                qt != t_seed && qt[2] in moved_q && (qt == t0 || qt[2] != t0[2] || moved_later) &&
+                    in_season(qt, y) && push!(cells, (; i, t = qt, model_year = y))
+            end
+        end
+        unsampled = setdiff(1:i, (c.i for c in cells))
+        isempty(unsampled) || error(
+            "$(length(unsampled)) kept moment rows sample no (quarter, model year) stratum, " *
+            "e.g. $(row_meta[first(unsampled)])",
+        )
+        per_row = @> DataFrame(cells) begin
+            groupby([:t, :model_year])
+            transform(nrow => :n)
+            groupby(:i)
+            combine(:n => (n -> mean(inv, n)) => :ω)
+            sort(:i)
+        end
+        per_row.ω ./ mean(per_row.ω)
+    end
+    @info "Stratum sample weights" extrema(ω) by_block = [
+        (name, mean(ω[[m.block == name for m in row_meta]])) for name in first.(block_specs)
+    ]
+
     struct KnitroFailure <: Exception
         status::String
     end
@@ -259,9 +297,8 @@ end
     add_sse_constraint!(c) = @constraint(model, sum(ϵ .^ 2) ≤ c)
 
     const SIGMA_FLOOR = 1e-8
-    weighted_sse_obj(σ) = sum((1 / max(σ[i], SIGMA_FLOOR)^2) * ϵ[i]^2 for i in 1:length(ϵ))
-    add_weighted_sse_constraint!(c, σ) =
-        @constraint(model, sum((1 / max(σ[i], SIGMA_FLOOR)^2) * ϵ[i]^2 for i in 1:length(ϵ)) ≤ c)
+    weighted_sse_obj(σ) = sum(@. ω / max(σ, SIGMA_FLOOR)^2 * ϵ^2)
+    add_weighted_sse_constraint!(c, σ) = @constraint(model, weighted_sse_obj(σ) ≤ c)
 
     set_start_values!(v) = set_start_value.(all_variables(model), v)
 
@@ -319,8 +356,8 @@ end
     set_sigma_for_diag!(σ) = (global _σ_for_diag = σ; nothing)
 
     # Attribute a solved bound to its binding constraint rows. In the weighted
-    # LP, the KKT shadow price on row i is ∝ ε_i/σ_i², so rank rows by the
-    # weighted residual ε_i/σ_i rather than raw ε_i — raw ε is dominated by
+    # LP, the KKT shadow price on row i is ∝ ω_i·ε_i/σ_i², so rank rows by the
+    # weighted residual √ω_i·ε_i/σ_i rather than raw ε_i — raw ε is dominated by
     # whichever row has the largest σ (cheapest slack sink) regardless of the
     # bound direction. Reports the top-K rows by weighted residual, grouped by
     # (block, quarter). `n_binding` = count of rows with ε_i > slack_floor
@@ -337,7 +374,7 @@ end
         n_binding = 0
         for i in eachindex(ε_vals)
             ε_i = ε_vals[i]
-            weighted[i] = ε_i / max(_σ_for_diag[i], 1e-8)
+            weighted[i] = sqrt(ω[i]) * ε_i / max(_σ_for_diag[i], 1e-8)
             ε_i > _ATTR_SLACK_FLOOR && (n_binding += 1)
         end
         # Top-K by weighted residual — these are the moments carrying the
@@ -468,7 +505,7 @@ function (@main)(_)
             unseen_vks
         ) unseen_vks
     @info "Step 1: unweighted feasibility" total_constraints n_j n_f n_t
-    c_unweighted, start_vals, sv = @fetch solve_bound!(MIN_SENSE, sum(ϵ .^ 2))
+    c_unweighted, start_vals, sv = @fetch solve_bound!(MIN_SENSE, sum(@. ω * ϵ^2))
     @info "Unweighted feasibility done" c_unweighted
 
     @everywhere workers() set_start_values!($start_vals)
@@ -569,13 +606,14 @@ function (@main)(_)
     # f_bounds = bounds_for("f", :f, n_f, f_skip_min, f_skip_max)
     # t_bounds = bounds_for("t", :t, n_t, t_skip_min, t_skip_max)
 
+    sample_weights = @fetch ω
     JLD2.save_object(
         "data/bbl_estimates.jld2",
         (;
             best_case, worst_case,
             w_weights, f_weights, t_weights, n_sales,
             avg_price_dollars, med_price_dollars, price_scale,
-            c_unweighted, c_weighted, σ,
+            c_unweighted, c_weighted, σ, ω = sample_weights,
         ),
     )
     return nothing
