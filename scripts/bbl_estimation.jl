@@ -59,6 +59,7 @@ end
     C_j_map = Mmap.mmap("data/bbl_C_j.map", Array{Float64, 3}, (n_row, n_col, n_j))
     C_f_map = Mmap.mmap("data/bbl_C_f.map", Array{Float64, 3}, (n_row, n_col, n_f))
     C_t_map = Mmap.mmap("data/bbl_C_t.map", Array{Float64, 3}, (n_row, n_col, n_t))
+    C_b_map = Mmap.mmap("data/bbl_C_b.map", Array{Float64, 3}, (n_row, n_col, 1))
 
     # Block spec: (name, n_scen, map_row_lo, map_row_hi, sorted), one per
     # {oneshot, persistent} × {random, uniform} run of Supply.Deviations.blocks().
@@ -73,6 +74,7 @@ end
     Cj_blocks = [zeros(Float64, n_tf * spec[2], n_j) for spec in block_specs]
     Cf_blocks = [zeros(Float64, n_tf * spec[2], n_f) for spec in block_specs]
     Ct_blocks = [zeros(Float64, n_tf * spec[2], n_t) for spec in block_specs]
+    Cb_blocks = [zeros(Float64, n_tf * spec[2], 1) for spec in block_specs]
 
     @info "Accumulating moment blocks" blocks = first.(block_specs) n_col n_tf N_TOTAL
     for s in 1:n_col
@@ -100,6 +102,9 @@ end
                     @view(Ct_blocks[bi][:, j]), @view(C_t_map[lo:hi, s, j]), perms, n_tf, n_scen
                 )
             end
+            accumulate_ranked!(
+                @view(Cb_blocks[bi][:, 1]), @view(C_b_map[lo:hi, s, 1]), perms, n_tf, n_scen
+            )
         end
     end
     for bi in eachindex(block_specs)
@@ -107,13 +112,15 @@ end
         Cj_blocks[bi] ./= n_col
         Cf_blocks[bi] ./= n_col
         Ct_blocks[bi] ./= n_col
+        Cb_blocks[bi] ./= n_col
     end
 
     # All-zero rows are the tautology 0 ≥ 0 (e.g. one-shot rows at the seed quarter, where the
     # perturbation is the observed policy); their σ is 0, so weighting would put 1/SIGMA_FLOOR² on them.
     keep = [
         (R_blocks[bi] .!= 0) .| vec(any(!iszero, Cj_blocks[bi]; dims = 2)) .|
-        vec(any(!iszero, Cf_blocks[bi]; dims = 2)) .| vec(any(!iszero, Ct_blocks[bi]; dims = 2))
+        vec(any(!iszero, Cf_blocks[bi]; dims = 2)) .|
+        vec(any(!iszero, Ct_blocks[bi]; dims = 2)) .| vec(any(!iszero, Cb_blocks[bi]; dims = 2))
         for bi in eachindex(block_specs)
     ]
     @info "Dropping all-zero moment rows" n_dropped = [count(!, k) for k in keep]
@@ -122,6 +129,7 @@ end
         Cj_blocks[bi] = Cj_blocks[bi][keep[bi], :]
         Cf_blocks[bi] = Cf_blocks[bi][keep[bi], :]
         Ct_blocks[bi] = Ct_blocks[bi][keep[bi], :]
+        Cb_blocks[bi] = Cb_blocks[bi][keep[bi], :]
     end
 
     # SparseMatrixCSC is column-major; store the transpose so nzrange(_, i)
@@ -129,6 +137,7 @@ end
     Cj_sps = [sparse(C') for C in Cj_blocks]
     Cf_sps = [sparse(C') for C in Cf_blocks]
     Ct_sps = [sparse(C') for C in Ct_blocks]
+    Cb_sps = [sparse(C') for C in Cb_blocks]
 
     # Recession-cone check across the stacked constraint set: for the polytope
     # {θ : Cθ ≥ -R}, `min θ_k` is unbounded below iff column k is ≤ 0 across
@@ -163,6 +172,8 @@ end
     @variable(model, 0.25 <= w[1:n_j] <= 10)
     @variable(model, -10 <= f[1:n_f] <= 10)
     @variable(model, -10 <= t[1:n_t] <= 10)
+    # Lump-sum bonus for hitting the sales target, in profit units (× price_scale = dollars).
+    @variable(model, 0 <= B[1:1] <= 1000)
     # treat f and t as nuisance FEs, sum-to-zero constraint
     # identifies the levels of wholesale price
     @constraint(model, sum(f) == 0)
@@ -179,6 +190,7 @@ end
         Cj_sp = Cj_sps[bi]
         Cf_sp = Cf_sps[bi]
         Ct_sp = Ct_sps[bi]
+        Cb_sp = Cb_sps[bi]
         for i in 1:length(R_b)
             global ϵ_rest
             ϵ_i, ϵ_rest = Iterators.peel(ϵ_rest)
@@ -187,6 +199,7 @@ end
             add_sparse_row!(expr, Cj_sp, i, w, s)
             add_sparse_row!(expr, Cf_sp, i, f, s)
             add_sparse_row!(expr, Ct_sp, i, t, s)
+            add_sparse_row!(expr, Cb_sp, i, B, s)
             @constraint(model, expr + ϵ_i ≥ 0)
         end
     end
@@ -269,6 +282,7 @@ end
             w = value.(model_copy[:w]),
             f = value.(model_copy[:f]),
             t = value.(model_copy[:t]),
+            B = value.(model_copy[:B]),
             ϵ = value.(model_copy[:ϵ]),
         )
         all_vals = value.(all_variables(model_copy))
@@ -284,10 +298,10 @@ end
 
     set_start_values!(v) = set_start_value.(all_variables(model), v)
 
-    # Per-moment σ under (w, f, t) start values. Reproduces the per-block
+    # Per-moment σ under (w, f, t, B) start values. Reproduces the per-block
     # accumulate_ranked pattern but tracks per-sim values instead of averaging,
     # so we can compute std over sims of the constraint LHS at start_vals.
-    function compute_moment_sigmas(w_start, f_start, t_start)
+    function compute_moment_sigmas(w_start, f_start, t_start, B_start)
         flat = Float64[]
         for (bi, (name, n_scen, lo, hi, sorted)) in enumerate(block_specs)
             n_rows = n_tf * n_scen
@@ -298,8 +312,9 @@ end
                 Cj_slice = C_j_map[lo:hi, s, :]
                 Cf_slice = C_f_map[lo:hi, s, :]
                 Ct_slice = C_t_map[lo:hi, s, :]
+                Cb_slice = C_b_map[lo:hi, s, :]
                 vals_raw = R_slice .+ Cj_slice * w_start .+
-                           Cf_slice * f_start .+ Ct_slice * t_start
+                           Cf_slice * f_start .+ Ct_slice * t_start .+ Cb_slice * B_start
                 perms = if sorted
                     [
                         sortperm(@view R_slice[tf_idx .+ (0:(n_scen - 1)) .* n_tf])
@@ -474,7 +489,7 @@ end
         top_str = format_binding_summary(bindings)
         return (;
             obj = obj_val,
-            w = named.w, f = named.f, t = named.t,
+            w = named.w, f = named.f, t = named.t, B = named.B,
             bindings, n_binding, max_ε, top_str,
         )
     end
@@ -494,7 +509,7 @@ function (@main)(_)
 
     @info "Step 2: weighted feasibility"
     c_weighted = start_vals_weighted = Inf
-    σ = @fetch compute_moment_sigmas(sv.w, sv.f, sv.t)
+    σ = @fetch compute_moment_sigmas(sv.w, sv.f, sv.t, sv.B)
     i = 1
     while true
         @info "Calculating c weights iteration $i"
@@ -502,7 +517,7 @@ function (@main)(_)
             MIN_SENSE, weighted_sse_obj(σ)
         )
         @everywhere workers() set_start_values!($start_vals_weighted)
-        σ = @fetch compute_moment_sigmas(sv.w, sv.f, sv.t)
+        σ = @fetch compute_moment_sigmas(sv.w, sv.f, sv.t, sv.B)
         c_change = abs(c_weighted - c_weighted_new)
         if c_change < 1e-2
             break
@@ -542,8 +557,8 @@ function (@main)(_)
         return solve_extreme_case(sense, w_weights, f_weights, t_weights)
     end
     for (name, sol) in (("Best case (min", best_case), ("Worst case (max", worst_case))
-        @info "$name sales-weighted marginal cost)" obj = sol.obj n_binding = sol.n_binding top =
-            sol.top_str
+        @info "$name sales-weighted marginal cost)" obj = sol.obj bonus_dollars =
+            only(sol.B) * price_scale n_binding = sol.n_binding top = sol.top_str
     end
 
     # # Sales-weighted markup range: avg_price − mc, bounded by best/worst mc.

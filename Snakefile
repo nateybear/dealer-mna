@@ -1469,6 +1469,7 @@ rule data_bbl_matrix:
         state_transition="data/state_transition.jld2",
         simulations=expand("data/bbl_simulation/seed_{seed}.jld2", seed=BBL_SEEDS),
         branches=expand("data/bbl_simulation/branches_seed_{seed}.jld2", seed=BBL_SEEDS),
+        sales_targets="data/sales_targets.jld2",
     output:
         matrix="data/bbl_matrix.jld2",
     log:
@@ -1491,6 +1492,7 @@ rule data_bbl_matrix_maps:
         C_j="data/bbl_C_j.map",
         C_f="data/bbl_C_f.map",
         C_t="data/bbl_C_t.map",
+        C_b="data/bbl_C_b.map",
     log:
         "logs/bbl_matrix_to_map.log",
     run:
@@ -1517,6 +1519,7 @@ rule data_bbl_estimation:
         C_j="data/bbl_C_j.map",
         C_f="data/bbl_C_f.map",
         C_t="data/bbl_C_t.map",
+        C_b="data/bbl_C_b.map",
         fords="data/arrow/fords.arrow",
         model_frames="data/model_frames.jld2",
     output:

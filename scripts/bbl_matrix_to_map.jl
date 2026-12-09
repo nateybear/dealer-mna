@@ -73,6 +73,9 @@ function (@main)(_)
         open(snakemake.output["C_t"], "w+") do io
             write_C!(io, mat.C_t, n_tf, n_sims, n_scen, n_t)
         end
+        open(snakemake.output["C_b"], "w+") do io
+            write_C!(io, mat.C_b, n_tf, n_sims, n_scen, 1)
+        end
     end
     return nothing
 end

@@ -2,6 +2,7 @@ using DealerMnA
 using .Demand
 
 using SparseArrays
+using LogExpFunctions: logistic
 
 const β = 0.95^0.25
 
@@ -57,6 +58,8 @@ struct BBLMatrices
     C_t::Matrix{M}
     R_j::Matrix{V}
     C_j::Matrix{M}
+    # One column, Σ_k β^k Pr(ι_{t0+k}) per row: the coefficient on the lump-sum target bonus B.
+    C_b::Matrix{M}
     # (quarter, model year) strata where scenario `scen`'s history moves row tf_idx's demand off
     # the policy's, in any sim: what each moment row samples, for bbl_estimation's sample weights.
     strata::Vector{Stratum}
@@ -65,7 +68,15 @@ end
 @inline played(class, outcome, i_j, deviated) =
     deviated ? Deviations.deviated(class, outcome, i_j) : (outcome.prices[i_j], outcome.q[i_j])
 
-function BBLMatrices(idx::BBLIndex, simulations, branch_files)
+# Pr(ι_t) = σ((Q_t − φ_t)/τ), the compliance model's link, at the demand the step plays. The seed
+# quarter (no φ) and a dealer that sat the quarter out keep the record's ι, as in the sim.
+function compliance_prob(class, outcome, deviated, τ)
+    (isnan(outcome.phi) || isempty(outcome.assortment)) && return Float64(outcome.iota)
+    Q = sum(last(played(class, outcome, i_j, deviated)) for i_j in eachindex(outcome.assortment))
+    return logistic((Q - outcome.phi) / τ)
+end
+
+function BBLMatrices(idx::BBLIndex, simulations, branch_files, τ)
     ### construction helpers
     # Row 1     = observed policy (the simulated spine)
     # Row n + 1 = deviation n of Supply.Deviations.ALL
@@ -120,6 +131,7 @@ function BBLMatrices(idx::BBLIndex, simulations, branch_files)
     C_j = newM(length(idx.vehicle_cols))
     R_s = newV()
     C_s = newM(length(stratum_cols))
+    C_b = newM(1)
 
     containers_and_lookups = (
         (f_lookup, R_f, C_f),
@@ -133,15 +145,21 @@ function BBLMatrices(idx::BBLIndex, simulations, branch_files)
     function fill_cell!(n, isim, sim, branches)
         class = n == 0 ? nothing : last(Deviations.ALL[n])
         triplets = [(Int[], Int[], Float64[]) for _ in containers_and_lookups]
+        bonus = zeros(length(idx.tf_rows))
         for tf in idx.tf_rows
             steps = history_steps(tf, n, sim, branches)
             for ((lookup, Rs, _), ijv) in zip(containers_and_lookups, triplets)
                 aggregate!(aggregator(lookup), tf, class, steps, Rs[n + 1, isim], ijv)
             end
+            bonus[idx.tf_row_index[tf]] = sum(
+                β^(fwd - 1) * compliance_prob(class, outcome, deviated, τ) for
+                (fwd, (_, outcome, deviated)) in enumerate(steps)
+            )
         end
         for ((_, _, Cs), (I, J, V)) in zip(containers_and_lookups, triplets)
             Cs[n + 1, isim] = sparse(I, J, V, size(Cs[n + 1, isim])...)
         end
+        C_b[n + 1, isim] = sparse(reshape(bonus, :, 1))
         return nothing
     end
 
@@ -168,7 +186,7 @@ function BBLMatrices(idx::BBLIndex, simulations, branch_files)
         end
     end
     strata = [s for set in found for s in set]
-    return BBLMatrices(idx, R_f, C_f, R_t, C_t, R_j, C_j, strata)
+    return BBLMatrices(idx, R_f, C_f, R_t, C_t, R_j, C_j, C_b, strata)
 end
 
 # for a given (t,f) tuple, walk its history `steps` forward a year and add its contribution to
@@ -320,7 +338,8 @@ function (@main)(_)
             "$(length(missing_rows)) BBL rows have no simulated histories, " *
             "e.g. $(first(missing_rows)); regenerate the branch files",
         )
-        JLD2.save_object(snakemake.output["matrix"], BBLMatrices(idx, sims, branch_files))
+        _, τ = JLD2.load_object(snakemake.input["sales_targets"])
+        JLD2.save_object(snakemake.output["matrix"], BBLMatrices(idx, sims, branch_files, τ))
     end
     return nothing
 end
