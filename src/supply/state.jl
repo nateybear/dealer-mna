@@ -19,7 +19,7 @@ const SIM_SIZE = 100
 # emits one coordinated demand row per shift, and bbl_matrix / bbl_estimation
 # take their scenario layout from `Deviations.ALL` (one `Uniform{α}` per shift)
 # so the counts can't drift.
-const COORDINATED_SHIFTS = Float32[0.75, 0.9, 0.95, 0.98, 0.99, 1.01, 1.02, 1.05, 1.1, 1.15]
+const COORDINATED_SHIFTS = Float32[0.85, 0.9, 0.95, 0.98, 0.99, 1.01, 1.02, 1.05, 1.1, 1.15]
 
 # BBL moment windows: one per start quarter, each spanning WINDOW_QUARTERS quarters (t0 … t0+4),
 # cut off at the last simulated quarter T_END (see `window_quarters`).
