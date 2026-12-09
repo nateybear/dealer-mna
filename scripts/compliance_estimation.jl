@@ -170,6 +170,8 @@ function (@main)(_)
     @info "τ fixed for sales-target booster" τ mean_q = mean(q_agg) std_q = std(q_agg) n_agg_rows =
         n_agg
 
+    # No ratchet: state (cols 0:ncols_state-1) and ι_lag (last col) never share a tree path, so last
+    # quarter's compliance shifts log φ the same way in every state. Quarter of year joins either.
     PHI_XGB_PARAMS = merge(
         Supply.XGB_DEFAULT_PARAMS,
         (
@@ -178,6 +180,9 @@ function (@main)(_)
             min_child_weight = 1,
             lambda = 1.0,
             eta = 0.1,
+            interaction_constraints = string(
+                [collect(0:ncols_state), [ncols_state, ncols_state + 1]]
+            ),
         ),
     )
 
